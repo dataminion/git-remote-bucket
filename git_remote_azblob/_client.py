@@ -8,15 +8,32 @@ Wraps `azure.identity.DefaultAzureCredential` and `BlobServiceClient` with
 sovereign-cloud awareness so the rest of the package never needs to think
 about commercial vs. GCC High endpoints.
 
+Two auth modes are supported:
+
+1. **Identity-based (production default):** uses
+   ``azure.identity.DefaultAzureCredential``. Reads ``AZURE_STORAGE_ACCOUNT``
+   for the account name and derives the endpoint suffix from
+   ``AZURE_AUTHORITY_HOST`` (commercial vs. gov).
+
+2. **Connection string (Azurite / local dev):** if
+   ``AZURE_STORAGE_CONNECTION_STRING`` is set, takes precedence and
+   constructs the client via ``BlobServiceClient.from_connection_string``.
+   This is the path used by the Azurite-based integration tests and by
+   any operator scenario that requires shared-key auth (e.g. testing a
+   fresh storage account before identity-based RBAC is granted).
+
 Environment inputs:
-    AZURE_STORAGE_ACCOUNT          Storage account name (required, no default).
-    AZURE_STORAGE_ENDPOINT_SUFFIX  Explicit endpoint suffix override
-                                   (e.g. "blob.core.usgovcloudapi.net").
-                                   When unset, derived from AZURE_AUTHORITY_HOST.
-    AZURE_AUTHORITY_HOST           Entra ID authority used by DefaultAzureCredential.
-                                   When this points at the US gov authority
-                                   (login.microsoftonline.us), the endpoint suffix
-                                   defaults to the gov blob endpoint.
+    AZURE_STORAGE_CONNECTION_STRING  Optional. Takes precedence over the
+                                     identity-based path when set.
+    AZURE_STORAGE_ACCOUNT            Storage account name (required for the
+                                     identity-based path).
+    AZURE_STORAGE_ENDPOINT_SUFFIX    Explicit endpoint suffix override
+                                     (e.g. "blob.core.usgovcloudapi.net").
+                                     When unset, derived from AZURE_AUTHORITY_HOST.
+    AZURE_AUTHORITY_HOST             Entra ID authority. When this points at
+                                     the US gov authority
+                                     (login.microsoftonline.us), the endpoint
+                                     suffix defaults to the gov blob endpoint.
 """
 
 import os
@@ -55,12 +72,20 @@ def _resolve_account(account: str | None) -> str:
         return env_account
     raise StorageAccountNotConfiguredError(
         "Azure storage account is not configured. Set the AZURE_STORAGE_ACCOUNT "
-        "environment variable or pass `account=` explicitly."
+        "or AZURE_STORAGE_CONNECTION_STRING environment variable, or pass "
+        "`account=` explicitly."
     )
 
 
 def build_blob_service_client(account: str | None = None) -> BlobServiceClient:
-    """Construct a BlobServiceClient using DefaultAzureCredential."""
+    """Construct a BlobServiceClient.
+
+    Uses ``AZURE_STORAGE_CONNECTION_STRING`` when set (for Azurite / local
+    dev); otherwise uses ``DefaultAzureCredential`` (production default).
+    """
+    conn_str = os.environ.get("AZURE_STORAGE_CONNECTION_STRING")
+    if conn_str:
+        return BlobServiceClient.from_connection_string(conn_str)
     resolved = _resolve_account(account)
     credential = DefaultAzureCredential()
     return BlobServiceClient(account_url=_account_url(resolved), credential=credential)

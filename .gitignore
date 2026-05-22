@@ -4,3 +4,8 @@
 __pychache__
 *.tar.gz
 .DS_Store
+
+# Local-only tooling (Azurite for integration tests — see tools/README.md)
+tools/node_modules/
+tools/azurite-data/
+tools/package-lock.json
