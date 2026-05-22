@@ -92,6 +92,17 @@ class Doctor:
                 repos[repo_name]["HEAD"] = head_ref
                 continue
 
+            # The lfs/ subtree holds LFS objects keyed by oid, not refs.
+            # Doctor only cares about refs and HEAD; skip LFS blobs so they
+            # don't show up as bogus zero-bundle "refs".
+            if relative_parts[0] == "lfs":
+                continue
+
+            # Ignore lock files in the ref analysis — stale locks are handled
+            # separately by list_and_handle_stale_locks.
+            if relative_parts[-1].endswith(".lock"):
+                continue
+
             ref = "/".join(relative_parts[:-1])
             leaf = relative_parts[-1]
             if not ref:
