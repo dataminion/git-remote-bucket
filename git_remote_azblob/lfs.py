@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -194,16 +195,36 @@ class LFSProcess:
         sys.stdout.flush()
 
 
+def _resolve_self_path() -> str:
+    """Find an absolute path to this binary.
+
+    git-lfs spawns the custom transfer agent via the path stored in the
+    repo's git config. Storing a bare name like ``git-lfs-azblob`` relies
+    on git-lfs's spawning context having our binary on PATH — which it
+    often doesn't (git config paths are not always evaluated against the
+    shell PATH the user invoked git with). Storing an absolute path
+    eliminates the failure mode where ``git reset --hard`` triggers a
+    smudge that can't find our transfer.
+    """
+    resolved = shutil.which("git-lfs-azblob")
+    if resolved:
+        return resolved
+    if sys.argv and os.path.sep in sys.argv[0]:
+        return os.path.realpath(sys.argv[0])
+    return "git-lfs-azblob"  # last resort — at least keeps install() working
+
+
 def install() -> None:
     """Register this binary as git-lfs's standalone transfer agent for the
     current repository."""
+    self_path = _resolve_self_path()
     result = subprocess.run(
         [
             "git",
             "config",
             "--add",
             "lfs.customtransfer.git-lfs-azblob.path",
-            "git-lfs-azblob",
+            self_path,
         ],
         stderr=subprocess.PIPE,
     )
