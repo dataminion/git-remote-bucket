@@ -42,7 +42,8 @@ re-targeted from Amazon S3 to Azure Blob Storage. See
 ## Quickstart
 
 ```bash
-pip install git-remote-azblob                          # install the helper
+# Install the helper (current Avient internal location — see Installation below)
+pip install 'git+https://github.com/dataminion/git-remote-azblob.git@azure-port'
 
 # One-time per shell (or set in ~/.zshrc or similar)
 export AZURE_STORAGE_ACCOUNT=stplmgmtdeploy01
@@ -59,10 +60,25 @@ For commercial Azure, omit `AZURE_AUTHORITY_HOST`.
 
 ## Installation
 
-`git-remote-azblob` is a Python 3.10+ package.
+`git-remote-azblob` is a Python 3.10+ package. **It is not published to
+public PyPI** — this is an Avient internal fork. Install directly from
+the GitHub repo:
 
 ```bash
-pip install git-remote-azblob
+# Pin to the current dev branch
+pip install 'git+https://github.com/dataminion/git-remote-azblob.git@azure-port'
+
+# Or pin to a tag once one is published, e.g.:
+# pip install 'git+https://github.com/dataminion/git-remote-azblob.git@v1.0.0'
+```
+
+For local development:
+
+```bash
+git clone https://github.com/dataminion/git-remote-azblob.git
+cd git-remote-azblob
+python3.13 -m venv .venv
+.venv/bin/pip install -e .
 ```
 
 It registers four console scripts on your PATH:

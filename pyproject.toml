@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/usavient/git-remote-azblob"
+Repository = "https://github.com/dataminion/git-remote-azblob"
 Upstream = "https://github.com/awslabs/git-remote-s3"
 
 [project.scripts]
