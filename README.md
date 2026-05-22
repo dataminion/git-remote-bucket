@@ -1,426 +1,518 @@
-# git-remote-s3
+# git-remote-azblob
 
-This library enables to use Amazon S3 as a git remote and LFS server.
+A Git remote helper and Git LFS custom transfer that uses **Azure Blob
+Storage** as a serverless Git remote. Works in both commercial Azure and
+**Azure US Government (GCC High)**.
 
-It provides an implementation of a [git remote helper](https://git-scm.com/docs/gitremote-helpers) to use S3 as a serverless Git server.
+`git push azblob://…` puts an immutable [git bundle](https://git-scm.com/docs/git-bundle)
+for each ref into a configurable container in a storage account. `git
+clone azblob://…` reads it back. Per-ref locking keeps concurrent pushes
+honest. LFS-tracked files travel as separate blobs under the same
+prefix.
 
-It also provide an implementation of the [git-lfs custom transfer](https://github.com/git-lfs/git-lfs/blob/main/docs/custom-transfers.md) to enable pushing LFS managed files to the same S3 bucket used as remote.
+This is an Avient internal fork of [awslabs/git-remote-s3](https://github.com/awslabs/git-remote-s3),
+re-targeted from Amazon S3 to Azure Blob Storage. See
+[*Differences from upstream*](#differences-from-upstream) below.
 
-## Table of Contents
+## Table of contents
 
+- [Quickstart](#quickstart)
 - [Installation](#installation)
-- [Prerequisites](#prerequisites)
-- [Security](#security)
-  - [Data encryption](#data-encryption)
-  - [Access control](#access-control)
-- [Use S3 remotes](#use-s3-remotes)
+- [Configuration](#configuration)
+- [Use cases](#use-cases)
   - [Create a new repo](#create-a-new-repo)
   - [Clone a repo](#clone-a-repo)
-  - [Branches, etc.](#branches-etc)
-  - [Using S3 remotes for submodules](#using-s3-remotes-for-submodules)
-- [Repo as S3 Source for AWS CodePipeline](#repo-as-s3-source-for-aws-codepipeline)
-  - [Archive file location](#archive-file-location)
-  - [Example AWS CodePipeline source action config](#example-aws-codepipeline-source-action-config)
-- [LFS](#lfs)
-  - [Creating the repo and pushing](#creating-the-repo-and-pushing)
-  - [Clone the repo](#clone-the-repo)
-- [Notes about specific behaviors of Amazon S3 remotes](#notes-about-specific-behaviors-of-amazon-s3-remotes)
-  - [Arbitrary Amazon S3 URIs](#arbitrary-amazon-s3-uris)
-  - [Concurrent writes](#concurrent-writes)
-- [Manage the Amazon S3 remote](#manage-the-amazon-s3-remote)
-  - [Delete branches](#delete-branches)
-  - [Protected branches](#protected-branches)
-- [Under the hood](#under-the-hood)
-  - [How S3 remote work](#how-s3-remote-work)
-  - [How LFS work](#how-lfs-work)
-  - [Debugging](#debugging)
-- [Credits](#credits)
+  - [Branches](#branches)
+  - [LFS](#lfs)
+  - [Repo as a deploy artifact source (`azblob+zip://`)](#repo-as-a-deploy-artifact-source-azblobzip)
+- [Management commands](#management-commands)
+  - [`git-azblob protect` / `unprotect`](#git-azblob-protect--unprotect)
+  - [`git-azblob delete-branch`](#git-azblob-delete-branch)
+  - [`git-azblob doctor`](#git-azblob-doctor)
+- [URL scheme reference](#url-scheme-reference)
+- [Storage layout — how it works](#storage-layout--how-it-works)
+- [Authentication](#authentication)
+  - [GCC High and conditional access](#gcc-high-and-conditional-access)
+- [Required Azure permissions (RBAC)](#required-azure-permissions-rbac)
+- [Troubleshooting](#troubleshooting)
+- [Differences from upstream](#differences-from-upstream)
+- [Development](#development)
+- [License](#license)
+
+## Quickstart
+
+```bash
+pip install git-remote-azblob                          # install the helper
+
+# One-time per shell (or set in ~/.zshrc or similar)
+export AZURE_STORAGE_ACCOUNT=stplmgmtdeploy01
+export AZURE_AUTHORITY_HOST=https://login.microsoftonline.us/   # GCC High
+az login --scope https://storage.azure.com/.default
+
+git init my-repo && cd my-repo
+echo hello > hello.txt && git add . && git commit -m "init"
+git remote add origin azblob://repos/myteam/my-repo
+git push -u origin main
+```
+
+For commercial Azure, omit `AZURE_AUTHORITY_HOST`.
 
 ## Installation
 
-`git-remote-s3` is a Python script and works with any Python version >= 3.9.
+`git-remote-azblob` is a Python 3.10+ package.
 
-Run:
-
-```
-pip install git-remote-s3
+```bash
+pip install git-remote-azblob
 ```
 
-## Prerequisites
+It registers four console scripts on your PATH:
 
-Before you can use `git-remote-s3`, you must:
+| Binary | What it does |
+|---|---|
+| `git-remote-azblob` | The Git remote helper. Git invokes this automatically when it sees an `azblob://` URL. |
+| `git-remote-azblob+zip` | Same as above, with auto-generated `repo.zip` artifacts (see [`azblob+zip://`](#repo-as-a-deploy-artifact-source-azblobzip)). |
+| `git-lfs-azblob` | LFS custom transfer agent. Run `git-lfs-azblob install` once per repo to register. |
+| `git-azblob` | Management CLI: `doctor`, `protect`, `unprotect`, `delete-branch`. |
 
-- Complete initial configuration:
+You also need:
 
-  - Creating an AWS account
-  - Configuring an IAM user or role
+- `git` (any modern version)
+- `git-lfs` if you use LFS (`brew install git-lfs` on macOS, `apt install git-lfs` on Debian/Ubuntu)
+- An Azure account, a storage account, and a container
 
-- Create an AWS S3 bucket (or have one already) in your AWS account.
-- Attach a minimal policy to that user/role that allows the to the S3 bucket:
+## Configuration
 
-  ```json
-  {
-    "Version": "2012-10-17",
-    "Statement": [
-      {
-        "Sid": "S3ObjectAccess",
-        "Effect": "Allow",
-        "Action": ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"],
-        "Resource": ["arn:aws:s3:::<BUCKET>/*"]
-      },
-      {
-        "Sid": "S3ListAccess",
-        "Effect": "Allow",
-        "Action": ["s3:ListBucket"],
-        "Resource": ["arn:aws:s3:::<BUCKET>"]
-      }
-    ]
-  }
-  ```
+Three environment variables control how the helper talks to Azure. All
+are honored by every console script.
 
-- Optional (but recommended) - use [SSE-KMS Bucket keys to encrypt the content of the bucket](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-key.html), ensure the user/role create previously has the permission to access and use the key.
+| Env var | Required? | Purpose |
+|---|---|---|
+| `AZURE_STORAGE_ACCOUNT` | Yes (for identity-based auth) | Storage account name, e.g. `stplmgmtdeploy01`. Not in the URL. |
+| `AZURE_AUTHORITY_HOST` | Required **only for GCC High** | Set to `https://login.microsoftonline.us/` for US Government tenants. Defaults to commercial otherwise. |
+| `AZURE_STORAGE_ENDPOINT_SUFFIX` | Optional override | e.g. `blob.core.usgovcloudapi.net`. Auto-derived from `AZURE_AUTHORITY_HOST` if unset. |
+| `AZURE_STORAGE_CONNECTION_STRING` | Optional | When set, takes precedence over identity auth. Useful for local dev against Azurite. |
+| `GIT_REMOTE_AZBLOB_VERBOSE` | Optional | `1` / `true` / `yes` → INFO-level logging to stderr from the helper. |
+| `GIT_REMOTE_AZBLOB_LOCK_TTL_SECONDS` | Optional | Override the 60s stale-lock TTL. |
 
-```json
-{
-  "Sid": "KMSAccess",
-  "Effect": "Allow",
-  "Action": ["kms:Decrypt", "kms:GenerateDataKey"],
-  "Resource": ["arn:aws:kms:<REGION>:<ACCOUNT>:key/<KEY_ID>"]
-}
+For a GCC High shell session, the minimum is:
+
+```bash
+export AZURE_STORAGE_ACCOUNT=<your-account>
+export AZURE_AUTHORITY_HOST=https://login.microsoftonline.us/
 ```
 
-- Install Python and its package manager, pip, if they are not already installed. To download and install the latest version of Python, [visit the Python website](https://www.python.org/).
-- Install Git on your Linux, macOS, Windows, or Unix computer.
-- Install the latest version of the AWS CLI on your Linux, macOS, Windows, or Unix computer. You can find instructions [here](https://docs.aws.amazon.com/cli/latest/userguide/installing.html).
+The endpoint suffix is derived: gov authority → `blob.core.usgovcloudapi.net`,
+otherwise → `blob.core.windows.net`.
 
-## Security
-
-### Data encryption
-
-All data is encrypted at rest and in transit by default. To add an additional layer of security you can use customer managed KMS keys to encrypt the data at rest on the S3 bucket. We recommend to use [Bucket keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-key.html) to minimize the KMS costs.
-
-### Access control
-
-Access control to the remote is ensured via IAM permissions, and can be controlled at:
-
-- bucket level
-- prefix level (you can use prefixes to store multiple repos in the same S3 bucket thus minimizing the setup effort)
-- KMS key level
-
-If you store multiple repos in a single bucket but would like to separate permissions to access each repo, you can do so by modifying the resource definitions for the object related action to specify the repo prefix and by adding a condition to the ListBucket action to restrict the operation to matching prefixes (and by consequence the corresponding repo) :
-
-```json
-      {
-        "Sid": "S3ObjectAccess",
-        "Effect": "Allow",
-        "Action": [
-          "s3:PutObject",
-          "s3:GetObject",
-          "s3:DeleteObject"
-        ],
-        "Resource": ["arn:aws:s3:::<BUCKET>/<REPO>/*"]
-      },
-      {
-        "Sid": "S3ListObjects",
-        "Effect": "Allow",
-        "Action": [
-          "s3:ListBucket",
-        ],
-        "Condition": {
-          "StringEquals": {
-            "s3:prefix": "<REPO>"
-          }
-        },
-        "Resource": ["arn:aws:s3:::<BUCKET>"]
-      },
-```
-
-Using the condition key restricts the access operation to the content of the specific repo in the bucket.
-
-## Use S3 remotes
+## Use cases
 
 ### Create a new repo
 
-S3 remotes are identified by the prefix `s3://` and at the bare minimum specify the name of the bucket. You can also provide a key prefix as in `s3://my-git-bucket/my-repo` and a profile `s3://my-profile@my-git-bucket/myrepo`.
-
 ```bash
-mkdir my-repo
-cd my-repo
-git init
-git remote add origin s3://my-git-bucket/my-repo
+mkdir my-repo && cd my-repo
+git init -b main
+git remote add origin azblob://repos/myteam/my-repo
+
+echo hello > hello.txt
+git add hello.txt
+git commit -m "init"
+git push -u origin main
 ```
 
-You can then add a file, commit and push the changes to the remote:
+The first push creates the storage layout (see [below](#storage-layout--how-it-works))
+and points the remote `HEAD` blob at the first pushed branch. Subsequent
+pushes replace the bundle for the affected ref.
 
-```bash
-echo "Hello" > hello.txt
-git add -A
-git commit -a -m "hello"
-git push --set-upstream origin main
-```
-
-The remote HEAD is set to track the branch that has been pushed first to the remote repo. To change the remote HEAD branch, delete the HEAD object `s3://<bucket>/<prefix>/HEAD` and then run `git-remote-s3 doctor s3://<bucket>/<prefix>`.
-
-When you use `s3+zip://` instead of `s3://`, an additional zip archive named `repo.zip` is uploaded next to the `sha.bundle` file. This is for example useful if you want to use the Repo as a S3 Source for AWS CodePipeline, which expects a `.zip` file. The path on S3 when you push to the `main` branch is for example `refs/heads/main/repo.zip`. See [How S3 remote work](#how-s3-remote-work) for more details about the bundle file.
+Any path-shaped prefix is fine. The `<org>/<repo>` two-segment pattern
+shown here (`myteam/my-repo`) mirrors GitHub's mental model; you can go
+deeper (`platform/migration/workers`) or shallower (`my-repo`).
 
 ### Clone a repo
 
-To clone the repo to another folder just use the normal git syntax using the s3 URI as remote:
+```bash
+git clone azblob://repos/myteam/my-repo
+```
+
+Standard git semantics. The first remote SHA is read from `HEAD`; refs
+are listed from blob names; bundles download and unbundle locally.
+
+### Branches
+
+Branches work normally:
 
 ```bash
-git clone s3://my-git-bucket/my-repo my-repo-clone
+git checkout -b feature/x
+git push -u origin feature/x
 ```
 
-### Branches, etc.
+Each branch maps to its own blob path: `<prefix>/refs/heads/<branch>/<sha>.bundle`.
+Force-pushes (`git push --force`) work against unprotected branches and
+are refused against [protected](#git-azblob-protect--unprotect) ones.
 
-Creating branches and pushing them works as normal:
+### LFS
+
+LFS-tracked files are stored as separate blobs at `<prefix>/lfs/<oid>` —
+content-addressed by the LFS object ID. The helper is idempotent: pushing
+a file with the same OID twice doesn't re-upload.
+
+First-time setup in a fresh repo:
 
 ```bash
-cd my-repo
-git checkout -b new_branch
-touch new_file.txt
-git add -A
-git commit -a -m "new file"
-git push origin new_branch
-```
-
-All git operations that do not rely on communication with the server should work as usual (eg `git merge`)
-
-### Using S3 remotes for submodules
-
-If you have a repo that uses submodules also hosted on S3, you need to run the following command:
-
-```
-git config protocol.s3.allow always
-```
-
-Or, to enable globally:
-
-```
-git config --global protocol.s3.allow always
-```
-
-## Repo as S3 Source for AWS CodePipeline
-
-[AWS CodePipeline](https://aws.amazon.com/codepipeline/) offers an [Amazon S3 source action](https://docs.aws.amazon.com/codepipeline/latest/userguide/integrations-action-type.html#integrations-source-s3)
-as location for your source code and application files. But this requires to `upload the source files as a single ZIP file`.
-As briefly mentioned in [Create a new repo](#create-a-new-repo), `git-remote-s3` can create and upload zip archives.
-When you use `s3+zip` as URI Scheme when you add the remote, `git-remote-s3` will automatically upload an archive that can be used by AWS CodePipeline.
-
-### Archive file location
-
-Let's assume your bucket name is `my-git-bucket` and the repo is called `my-repo`. Run `git remote add origin s3+zip://my-git-bucket/my-repo` to use it as remote.
-When you now commit your changes and push to the remote, an additional `repo.zip` file will be uploaded to the bucket.
-For example, if you push to the `main` branch (`git push origin main`), the file is available under `s3://my-git-bucket/my-repo/refs/heads/main/repo.zip`.
-When you push to a branch called `fix_a_bug` it's available under `s3://my-git-bucket/my-repo/refs/heads/fix_a_bug/repo.zip`.
-And if you create and push a tag called `v1.0` it will be `s3://my-git-bucket/my-repo/refs/tags/v1.0/repo.zip`.
-
-### Example AWS CodePipeline source action config
-
-Your AWS CodePipeline Action configuration to trigger when you update your `main` branch:
-
-- Action Provider: `Amazon S3`
-- Bucket: `my-git-bucket`
-- S3 object key: `my-repo/refs/heads/main/repo.zip`
-- Change detection options: `AWS CodePipeline`
-
-Visit [Tutorial: Create a simple pipeline (S3 bucket)](https://docs.aws.amazon.com/codepipeline/latest/userguide/tutorials-simple-s3.html) to learn more about a S3 bucket as source action.
-
-## LFS
-
-To use LFS you need to first install git-lfs. You can refer to the [official documentation](https://git-lfs.com/) on how to do this on your system.
-
-Next, you need enable the S3 integration by running the following command in the repo folder:
-
-```bash
-git-lfs-s3 install
-```
-
-which is a short cut for:
-
-```bash
-git config --add lfs.customtransfer.git-lfs-s3.path git-lfs-s3
-git config --add lfs.standalonetransferagent git-lfs-s3
-```
-
-### Creating the repo and pushing
-
-Let's assume we want to store TIFF file in LFS.
-
-```bash
-mkdir lfs-repo
-cd lfs-repo
-git init
-git lfs install
-git-lfs-s3 install
-git lfs track "*.tiff"
+git lfs install                  # one-time per machine
+git-lfs-azblob install           # registers our standalone transfer
+git lfs track "*.bin"
 git add .gitattributes
-<put file.tiff in the repo>
-git add file.tiff
-git commit -a -m "my first tiff file"
-git remote add origin s3://my-git-bucket/lfs-repo
-git push --set-upstream origin main
+echo binary > sample.bin && git add sample.bin
+git commit -m "binary"
+git push -u origin main
 ```
 
-### Clone the repo
+`git-lfs-azblob install` writes an absolute path to git config so it
+works from any subsequent git invocation, including ones spawned by
+hooks or CI.
 
-When cloning a repo using the S3 remote for LFS, `git-lfs` can't know how to fetch the files since we have yet to add the configuration.
-
-It involves 2 extra steps.
-
-```bash
-% git clone s3://my-git-bucket/lfs-repo lfs-repo-clone
-Error downloading object: file.tiff (54238cf): Smudge error: Error downloading file.tiff (54238cfaaaa42dda05da0e12bf8ee3156763fa35296085ccdef63b13a87837c5): batch request: ssh: Could not resolve hostname s3: Name or service not known: exit status 255
-...
-```
-
-To fix:
+**Cloning a repo that uses LFS:** `git clone` succeeds, but the working
+tree LFS files fail to materialize until you register the custom
+transfer in the new repo:
 
 ```bash
-cd lfs-repo-clone
-git-lfs-s3 install
+git clone azblob://repos/myteam/my-repo
+cd my-repo
+git-lfs-azblob install
 git reset --hard main
 ```
 
-## Notes about specific behaviors of Amazon S3 remotes
+After `git reset --hard`, LFS pulls each `<prefix>/lfs/<oid>` blob and
+populates the working tree.
 
-### Arbitrary Amazon S3 URIs
+### Repo as a deploy artifact source (`azblob+zip://`)
 
-An Amazon S3 URI for a valid bucket and an arbitrary prefix which does not contain the right structure under it, is considered valid.
-
-`git ls-remote` returns an empty list and `git clone` clones an empty repository for which the S3 URI is set as remote origin.
-
-```
-% git clone s3://my-git-bucket/this-is-a-new-repo
-Cloning into 'this-is-a-new-repo'...
-warning: You appear to have cloned an empty repository.
-% cd this-is-a-new-repo
-% git remote -v
-origin  s3://my-git-bucket/this-is-a-new-repo (fetch)
-origin  s3://my-git-bucket/this-is-a-new-repo (push)
-```
-
-**Tip**: This behavior can be used to quickly create a new git repo.
-
-`git-remote-s3` implements **per-reference locking** to prevent concurrent write conflicts when multiple clients push to the same branch simultaneously.
-
-
-When pushing to a remote reference, `git-remote-s3` uses S3 conditional writes to acquire an exclusive lock for that specific reference:
-
-1. **Lock acquisition**: A lock file is created at `<prefix>/<ref>/LOCK#.lock` using S3's `IfNoneMatch="*"` condition, ensuring only one client can acquire the lock at a time
-2. **Push execution**: While holding the lock, the client safely uploads the new bundle and cleans up the previous one
-3. **Lock release**: The lock is automatically released after the push completes
-
-#### Concurrent push behavior
-
-If multiple clients attempt to push to the same reference simultaneously:
-
-- Only one client will successfully acquire the lock and proceed with the push
-- Other clients will receive a clear error message indicating lock acquisition failed
-- The failed clients can retry their push after the lock is released
-
-Example error message when lock acquisition fails:
-
-```
-error refs/heads/main "failed to acquire ref lock at my-repo/refs/heads/main/LOCK#.lock. 
-Another client may be pushing. If this persists beyond 60s, 
-run git-remote-s3 doctor --lock-ttl 60 to inspect and optionally clear stale locks."
-```
-
-#### Lock timeout and cleanup
-
-- **Lock TTL**: Locks automatically expire after 60 seconds by default (configurable via `GIT_REMOTE_S3_LOCK_TTL` environment variable)
-- **Stale lock detection**: If a lock becomes stale (older than the TTL), it can be automatically replaced during lock acquisition
-- **Manual cleanup**: Use `git-remote-s3 doctor <s3-uri> --lock-ttl <seconds>` to inspect and optionally clean up stale locks
-
-This locking mechanism eliminates the race conditions that could previously result in multiple bundles per reference, ensuring consistent repository state across concurrent operations.
-
-
-### Concurrent writes
-
-Due to the distributed nature of `git`, there might be cases (albeit rare) where 2 or more `git push` are executed at the same time by different user with their own modification of the same branch. `git-remote-s3` implements **per-reference locking** to prevent concurrent write conflicts in those cases.
-
-#### Per-reference locking
-The git command executes the push in 4 steps:
-
-1. first it checks if the remote reference is the correct ancestor for the commit being pushed
-2. if that is correct it invokes the `git-remote-s3` command then attempts acquire a lock by creating the lock object `<prefix>/<ref>/LOCK#.lock` using S3 conditional writes.
-3. while holding the lock, `git-remote-s3` safely writes the bundle to the S3 bucket at the `refs/heads/<branch>` path
-4. `git-remote-s3` deletes the lock object after the push succeeds, thereby releasing the lock for that ref
-
-Clients that fail to acquire the lock will fail with the following error and can try to push again.
-
-```
-error refs/heads/main "failed to acquire ref lock at my-repo/refs/heads/main/LOCK#.lock. 
-Another client may be pushing. If this persists beyond 60s, 
-run git-remote-s3 doctor --lock-ttl 60 to inspect and optionally clear stale locks."
-```
-
-The per-reference locks automatically expire after 60 seconds by default. This TTL is configurable via `GIT_REMOTE_S3_LOCK_TTL` environment variable
-If for some reason a reference's lock becomes stale, `git-remote-s3` automatically clears it when executing a git push.
-If you repeatedly run into lock acquisition failures or otherwise want to manually clean up stale locks, run `git-remote-s3 doctor <s3-uri> --lock-ttl <seconds>` to inspect and optionally remove those stale locks.
-
-#### Multiple branch heads
-In the (rare) case where multiple `git push` commands are simultaneously executed with one or more clients running an outdated version of `git-remote-s3` without locking proection, then it is possible that that multiple bundles will be written to S3 for the same branch head. All subsequent `git push` commands will fail with the following error:
-
-```
-error: dst refspec refs/heads/<branch>> matches more than one
-error: failed to push some refs to 's3://<bucket>/<prefix>'
-```
-
-To fix this issue, run the `git-remote-s3 doctor <s3-uri>` command. By default it will create a new branch for every bundle that should not be retained. The user can then checkout the branch locally and merge it to the original branch. If you want instead to remove the bundle, specify `--delete-bundle`.
-
-## Manage the Amazon S3 remote
-
-### Delete branches
-
-To remove remote branches that are not used anymore you can use the `git-s3 delete-branch <s3uri> -b <branch_name>` command. This command deletes the bundle object(s) from Amazon S3 under the branch path.
-
-### Protected branches
-
-To protect/unprotect a branch run `git s3 protect <remote> <branch-name>` respectively `git s3 unprotect <remote> <branch-name>`.
-
-## Under the hood
-
-### How S3 remote work
-
-Bundles are stored in the S3 bucket as `<prefix>/<ref>/<sha>.bundle`.
-
-When listing remote ref (eg explicitly via `git ls-remote`) we list all the keys present under the given `<prefix>`.
-
-When pushing a new ref (eg a commit), we get the sha of the ref, we bundle the ref via `git bundle create <sha>.bundle <ref>` and store it to S3 according the schema above.
-
-If the push is successful, the code removes the previous bundle associated to the ref.
-
-If two user concurrently push a commit based on the same current branch head to the remote both bundles would be written to the repo and the current bundle removed. No data is lost, but no further push will be possible until all bundles but one are removed.
-For this you can use the `git s3 doctor <remote>` command.
-
-### How LFS work
-
-The LFS integration stores the file in the bucket defined by the remote URI, under a key `<prefix>/lfs/<oid>`, where oid is the unique identifier assigned by git-lfs to the file.
-
-If an object with the same key already exists, git-lfs-s3 does not upload it again.
-
-### Debugging
-
-Use `--verbose` flag or set `transfer.verbosity=2` to print debug information when performing git operations:
+Use the `azblob+zip://` scheme to also publish a `repo.zip` archive next
+to each ref's bundle. Useful for deploy targets that expect a zip
+artifact:
 
 ```bash
-git -c transfer.verbosity=2 push origin main
+git remote add origin azblob+zip://repos/myteam/my-repo
+git push -u origin main
+# Now there is a blob at <prefix>/refs/heads/main/repo.zip
+# carrying commit-message metadata via x-ms-meta-codepipeline-artifact-revision-summary.
 ```
 
-For early errors (like credential issues), use the environment variable:
+This is the migration path away from manual zip-then-upload deploy
+workflows. Deploy targets keep fetching a zip; producers move to
+committing.
+
+## Management commands
+
+### `git-azblob protect` / `unprotect`
+
+Mark a branch protected to refuse force-pushes (the helper ignores `+`
+on the ref). Implementation is a sentinel blob at
+`<prefix>/refs/heads/<branch>/PROTECTED#`.
 
 ```bash
-GIT_REMOTE_S3_VERBOSE=1 git push origin main
+git-azblob protect origin main
+git-azblob unprotect origin main
 ```
 
-Logs will be put to stderr.
+### `git-azblob delete-branch`
 
-For LFS operations you can enable and disable debug logging via `git-lfs-s3 enable-debug` and `git-lfs-s3 disable-debug` respectively. Logs are put in `.git/lfs/tmp/git-lfs-s3.log` in the repo.
+Removes all blobs under `<prefix>/refs/heads/<branch>/` (interactive
+confirmation prompt).
 
-## Credits
+```bash
+git-azblob delete-branch origin old-experiment
+```
 
-The git S3 integration was inspired by the work of Bryan Gahagan on [git-remote-s3](https://github.com/bgahagan/git-remote-s3).
+### `git-azblob doctor`
 
-The LFS implementation benefitted from [lfs-s3](https://github.com/nicolas-graves/lfs-s3) by [@nicolas-graves](https://github.com/nicolas-graves). If you do not need to use the git-remote-s3 transport you should use that project.
+Walks the prefix and reports the state of every ref. Detects and offers
+to fix two corruption modes:
+
+1. **Multiple bundles for the same ref.** Can happen if two pre-locking
+   clients pushed simultaneously (no longer possible with the lock, but
+   doctor knows how to clean up legacy state). Lets you pick which
+   bundle to keep; the others are either moved to a sibling branch with
+   a random suffix (default — preserves the history) or deleted
+   (`--delete-bundle`).
+2. **Stale `LOCK#.lock` files.** With `--delete-stale-locks`, removes
+   any lock blob older than `--lock-ttl <seconds>` (default 60).
+
+```bash
+git-azblob doctor origin                               # interactive report
+git-azblob doctor origin --delete-stale-locks          # cleanup mode
+```
+
+## URL scheme reference
+
+```
+azblob://<container>/<prefix>
+azblob+zip://<container>/<prefix>
+```
+
+- `<container>` — Azure container name. 3–63 chars, lowercase + digits +
+  hyphens (Azure's container naming rules; the parser rejects invalid
+  forms early).
+- `<prefix>` — A multi-segment blob-name prefix that identifies the
+  repo. Conventionally `<org>/<repo>` but any depth is fine. Multiple
+  repos share a single container by using different prefixes.
+- The **storage account name is not in the URL.** It comes from
+  `AZURE_STORAGE_ACCOUNT`. This deliberately decouples auth+endpoint
+  from how individual repos are named.
+
+## Storage layout — how it works
+
+A single container holds many repos, distinguished by prefix. Each
+repo's layout:
+
+```
+<prefix>/HEAD                                       text — the default ref
+<prefix>/refs/heads/<branch>/<sha>.bundle           one git bundle per ref
+<prefix>/refs/heads/<branch>/PROTECTED#             empty — protection sentinel
+<prefix>/refs/heads/<branch>/LOCK#.lock             empty — per-ref push mutex
+<prefix>/refs/heads/<branch>/repo.zip               only for azblob+zip://
+<prefix>/refs/tags/<tag>/<sha>.bundle               tags follow the same shape
+<prefix>/lfs/<oid>                                  LFS objects (content-addressed)
+```
+
+**Per-ref locking** uses Azure's `If-None-Match: *` semantics (via the
+SDK's `overwrite=False`). The first client to acquire wins; the second
+gets a `ResourceExistsError` and is told to retry. Locks older than
+`lock_ttl_seconds` (default 60) are considered stale and a fresh client
+can take them over. The `LOCK#.lock` blob is deleted in the `finally`
+block of every push.
+
+**Bundle replacement** is "upload new, then delete old" — ordered so a
+crash mid-push never leaves the ref empty.
+
+**Multipart concurrency** for both upload and download is 8 parallel
+chunks (the Azure SDK's `max_concurrency=8`).
+
+## Authentication
+
+By default the helper uses `azure.identity.DefaultAzureCredential`, which
+tries (in order):
+
+1. Environment variables (`AZURE_CLIENT_ID` etc.) — service principals
+2. Workload identity (Kubernetes / AKS)
+3. Managed identity (when running on Azure compute)
+4. Azure CLI (`az login`)
+5. Visual Studio Code, Azure Developer CLI, etc.
+
+For developer machines the Azure CLI path is most common — `az login`
+once and you're set, until your token expires.
+
+If `AZURE_STORAGE_CONNECTION_STRING` is set, it takes precedence and the
+helper uses shared-key auth. This is intended for local dev against
+[Azurite](https://learn.microsoft.com/azure/storage/common/storage-use-azurite),
+not production.
+
+### GCC High and conditional access
+
+Avient's tenant (and most regulated tenants) enforces a **conditional
+access policy that caps Azure CLI tokens to about 4 hours**. When your
+token expires you'll see:
+
+```
+fatal: invalid credentials: DefaultAzureCredential failed to retrieve a token …
+    AzureCliCredential: ERROR: AADSTS70043: The refresh token has
+    expired or is invalid due to sign-in frequency checks by
+    conditional access.
+```
+
+Re-authenticate with a storage-scoped request:
+
+```bash
+az login --scope https://storage.azure.com/.default
+```
+
+The `--scope` is the important bit — it requests a token specifically
+for the storage data plane that satisfies the CA policy. Plain `az login`
+gets you an ARM token that won't pass the storage-data CA condition.
+
+## Required Azure permissions (RBAC)
+
+The helper uses **data-plane** access to blob storage, which is a
+separate concept from control-plane (Owner / Contributor on the
+resource).
+
+| Role | Sufficient? | Scope |
+|---|---|---|
+| `Storage Blob Data Owner` | Yes | Container or storage account |
+| `Storage Blob Data Contributor` | Yes | Container or storage account |
+| `Storage Blob Data Reader` | Read-only (clone but not push) | Container or storage account |
+
+Control-plane roles (`Owner`, `Contributor`, `Storage Account
+Contributor`) do **not** grant data-plane access. This trips up first-time
+operators routinely.
+
+**Recommended:** assign `Storage Blob Data Contributor` (or `Owner` if
+the user needs to also manage `PROTECTED#`) scoped to the container, not
+the whole account. This minimizes blast radius and lets multiple teams
+share an account.
+
+For team-isolation patterns (give `infosec/*` to one team and
+`platform/*` to another), use **role assignment ABAC conditions** —
+container-level RBAC plus a path-prefix condition:
+
+```
+@Resource[Microsoft.Storage/storageAccounts/blobServices/containers/blobs:path]
+    StringStartsWith 'infosec/'
+```
+
+## Troubleshooting
+
+### `fatal: invalid credentials …`
+
+You're either not logged in, or your token expired. See [GCC High and
+conditional access](#gcc-high-and-conditional-access) above. Run:
+
+```bash
+az login --scope https://storage.azure.com/.default
+```
+
+### `fatal: Azure storage error: … AuthorizationPermissionMismatch`
+
+Your principal lacks data-plane RBAC. See [Required Azure permissions](#required-azure-permissions-rbac).
+You can verify with:
+
+```bash
+az role assignment list --assignee <you@your-tenant.com> \
+  --scope /subscriptions/.../storageAccounts/<name>/blobServices/default/containers/<container> \
+  --include-inherited
+```
+
+### `fatal: container not found`
+
+The container doesn't exist in the named storage account. Create it:
+
+```bash
+az storage container create --account-name <account> --name <container> \
+  --auth-mode login --public-access off
+```
+
+### `error refs/heads/<branch> "failed to acquire ref lock …"`
+
+Another client is pushing to the same ref, or a previous push died
+without releasing its lock. Wait 60s and retry; if it persists,
+inspect/clean stale locks:
+
+```bash
+git-azblob doctor origin --delete-stale-locks
+```
+
+### `Error downloading object: <file>: Smudge error: … EOF` (LFS)
+
+The LFS custom transfer isn't registered for the current repo, or its
+path in git config can't be found. Run:
+
+```bash
+git-lfs-azblob install
+git reset --hard main
+```
+
+### Helper isn't being found at all
+
+Git's error is `git: 'remote-azblob' is not a git command. See 'git --help'.`
+That means `git-remote-azblob` isn't on PATH. If you installed inside a
+venv, activate it or add `<venv>/bin` to PATH:
+
+```bash
+source /path/to/venv/bin/activate
+```
+
+## Differences from upstream
+
+This fork incorporates two bug fixes that also apply to the upstream
+[awslabs/git-remote-s3](https://github.com/awslabs/git-remote-s3) (which
+shipped without test coverage on `lfs.py` or `manage.py`):
+
+1. **LFS install stores an absolute path to the transfer binary.**
+   Upstream stores the bare name `git-lfs-s3`, which git-lfs may fail
+   to find when it spawns the transfer from a non-shell context. Our
+   `git-lfs-azblob install` resolves the absolute path at install time
+   via `shutil.which`.
+2. **Doctor skips the `lfs/` subtree and `.lock` files when analyzing
+   refs.** Upstream's `analyze_repo` treats every blob under the prefix
+   as a potential ref, including LFS objects. With LFS-using repos this
+   produces "lfs: Multiple refs" output and (worse) lets the interactive
+   `fix_multiple_bundles` flow delete LFS objects. Our fork filters them
+   out explicitly.
+
+Both fixes have integration test coverage at `test/integration/`.
+
+Beyond the bug fixes, this fork is a wholesale re-targeting:
+
+- **Storage:** Amazon S3 → Azure Blob Storage
+- **Auth:** boto3 profile lookup → `azure.identity.DefaultAzureCredential`
+  with sovereign-cloud awareness
+- **URL scheme:** `s3://[profile@]bucket/prefix` → `azblob://container/prefix`
+  (storage account lives in env, not URL)
+- **GCC High first-class support** — gov endpoint suffix and authority
+  derivation are built in
+- **Storage / protocol split:** the upstream's monolithic `S3Remote`
+  class is split into `AzBlobBackend` (pure storage operations) and
+  `AzBlobRemoteHelper` (stdin/stdout protocol shim). This is the seam
+  along which a future GCC High-native git-over-HTTPS service could
+  import `AzBlobBackend` directly without dragging in the remote-helper
+  protocol code.
+
+## Development
+
+### Running the test suite
+
+```bash
+python3.13 -m venv .venv
+.venv/bin/pip install -e . pytest
+.venv/bin/pytest test/                  # 76 unit tests (mocked Azure SDK)
+```
+
+For the full suite including the wire-level Azurite integration tests:
+
+```bash
+# One-time
+cd tools && npm install && cd ..
+
+# Each test run
+./tools/node_modules/.bin/azurite-blob \
+  --location ./tools/azurite-data \
+  --silent \
+  --blobHost 127.0.0.1 \
+  --blobPort 10000 \
+  --skipApiVersionCheck &
+
+.venv/bin/pytest test/                  # 76 unit + 14 integration = 90
+```
+
+The integration tests auto-skip when Azurite isn't reachable, so running
+`pytest test/` without Azurite still runs the unit suite.
+
+### CI
+
+GitHub Actions workflow at `.github/workflows/python-pytest.yml` runs
+Python 3.13 + Azurite on every push and PR.
+
+### Architecture
+
+- `git_remote_azblob/_client.py` — Azure SDK client factory with
+  sovereign-cloud awareness
+- `git_remote_azblob/backend.py` — `AzBlobBackend`: pure storage
+  operations (list refs, get/put bundle, acquire/release lock, HEAD I/O)
+- `git_remote_azblob/helper.py` — `AzBlobRemoteHelper`: Git remote-helper
+  protocol shim (stdin/stdout state machine) that delegates all storage
+  to the backend, plus the `git-remote-azblob` `main()` console entry
+- `git_remote_azblob/lfs.py` — LFS custom transfer agent
+- `git_remote_azblob/manage.py` — `Doctor` + `ManageBranch` + the
+  `git-azblob` CLI
+- `git_remote_azblob/git.py` — pure subprocess wrappers around git
+  (`bundle`, `rev-parse`, `is_ancestor`, ...) — unchanged from upstream
+
+## License
+
+Apache License 2.0. See [`LICENSE`](LICENSE).
+
+This project is a fork of
+[awslabs/git-remote-s3](https://github.com/awslabs/git-remote-s3),
+licensed under Apache 2.0. See [`NOTICE`](NOTICE) for attribution and
+[`THIRD_PARTY_NOTICE.md`](THIRD_PARTY_NOTICE.md) for third-party
+component notices.

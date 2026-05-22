@@ -1,2 +1,6 @@
-git-remote-s3
-Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved. 
+git-remote-azblob
+Copyright 2026 Avient Corporation
+
+This product includes software originally developed by Amazon.com, Inc.
+or its affiliates as git-remote-s3 (https://github.com/awslabs/git-remote-s3),
+licensed under the Apache License, Version 2.0.

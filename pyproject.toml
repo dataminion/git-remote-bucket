@@ -1,6 +1,6 @@
 [project]
 name = "git-remote-azblob"
-version = "1.0.0.dev0"
+version = "1.0.0"
 description = "A git remote helper for Azure Blob Storage with GCC High support"
 authors = [
     { name = "Austin Leahy", email = "Austin.Leahy@usavient.com" },
