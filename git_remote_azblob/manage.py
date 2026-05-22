@@ -6,16 +6,25 @@
 """Management CLI for Azure Blob git remotes.
 
 Provides ``git-azblob doctor``, ``protect``, ``unprotect``, ``delete-branch``.
-
-All methods are stubs in this sprint (S3); implementation lands in S5.
 """
 
 from __future__ import annotations
 
+import argparse
+import datetime
 import sys
+import uuid
 from typing import Any
 
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    HttpResponseError,
+)
+
+from ._client import build_container_client
 from .backend import DEFAULT_LOCK_TTL_SECONDS
+from .common import parse_git_url
+from .git import GitError, get_remote_url
 
 
 class Doctor:
@@ -24,8 +33,6 @@ class Doctor:
     Operates directly on a ``ContainerClient`` (not through ``AzBlobBackend``)
     because the doctor's job is precisely to inspect and surgically modify
     the storage layout when the normal invariants have been violated.
-
-    All methods are stubs in this sprint; implementation lands in S5.
     """
 
     def __init__(
@@ -43,62 +50,174 @@ class Doctor:
         self.delete_stale_locks = delete_stale_locks
 
     def run(self) -> None:
-        """End-to-end doctor flow: analyze_repo, print report, fix_issues.
-        Implementation lands in S5."""
-        raise NotImplementedError("Doctor.run — S5")
+        repos = self.analyze_repo()
+        for r in repos:
+            print(f"{r}:")
+            head_ref = "Invalid"
+            for ref in repos[r]["refs"]:
+                if repos[r]["HEAD"] == ref:
+                    head_ref = ref
+                ref_value = repos[r]["refs"][ref]
+                marker = "*" if ref_value["protected"] else ""
+                state = "Ok" if len(ref_value["bundles"]) == 1 else "Multiple refs"
+                print(f" {marker} {ref}: {state}")
+            if head_ref == "Invalid":
+                repos[r]["HEAD"] = head_ref
+            print(f"  HEAD: {head_ref}")
+        self.fix_issues(repos)
 
     def analyze_repo(self) -> dict[str, Any]:
-        """Walk the prefix, returning a nested dict::
+        blobs = list(self.container.list_blobs(name_starts_with=self.prefix + "/"))
+        repos: dict[str, Any] = {}
+        for blob in blobs:
+            key = blob.name
+            parts = key.split("/")
+            # Walk up to find which prefix (repo) this blob belongs to. With
+            # `prefix=self.prefix` we are scoped to exactly one repo.
+            repo_name = self.prefix
+            if repo_name not in repos:
+                repos[repo_name] = {"refs": {}, "HEAD": "Missing"}
 
-            {
-                "<repo>": {
-                    "refs": {
-                        "<ref>": {"protected": bool, "bundles": [{sha, lastModified}, ...]}
-                    },
-                    "HEAD": "<ref>" | "Missing"
+            # Strip the leading prefix segments
+            prefix_segs = self.prefix.split("/")
+            relative_parts = parts[len(prefix_segs):]
+            if not relative_parts:
+                continue
+
+            if relative_parts[0] == "HEAD":
+                head_blob = self.container.get_blob_client(key)
+                head_ref = (
+                    head_blob.download_blob().readall().decode("utf-8").strip()
+                )
+                repos[repo_name]["HEAD"] = head_ref
+                continue
+
+            ref = "/".join(relative_parts[:-1])
+            leaf = relative_parts[-1]
+            if not ref:
+                continue
+            if ref not in repos[repo_name]["refs"]:
+                repos[repo_name]["refs"][ref] = {
+                    "protected": False,
+                    "bundles": [],
                 }
-            }
-
-        Implementation lands in S5."""
-        raise NotImplementedError("Doctor.analyze_repo — S5")
+            if leaf == "PROTECTED#":
+                repos[repo_name]["refs"][ref]["protected"] = True
+            elif leaf.endswith(".bundle"):
+                sha = leaf.split(".")[0]
+                repos[repo_name]["refs"][ref]["bundles"].append(
+                    {"sha": sha, "lastModified": blob.last_modified}
+                )
+        return repos
 
     def fix_issues(self, repos: dict[str, Any]) -> None:
-        """Dispatch to ``fix_multiple_bundles``, ``fix_head``, and
-        ``list_and_handle_stale_locks`` based on the analysis.
-        Implementation lands in S5."""
-        raise NotImplementedError("Doctor.fix_issues — S5")
+        for r in repos:
+            for ref in repos[r]["refs"]:
+                if len(repos[r]["refs"][ref]["bundles"]) > 1:
+                    self.fix_multiple_bundles(repos, r, ref)
+            if repos[r]["HEAD"] == "Invalid":
+                self.fix_head(repos, r)
+        self.list_and_handle_stale_locks()
 
     def fix_multiple_bundles(
         self, repos: dict[str, Any], repo: str, ref: str
     ) -> None:
-        """Interactive recovery when a ref has more than one bundle.
-
-        Either deletes the extras (``--delete-bundle``) or moves them to
-        new branches named ``<ref>_<random8>``. Uses ``input()`` to ask
-        which bundle to keep. Implementation lands in S5."""
-        raise NotImplementedError("Doctor.fix_multiple_bundles — S5")
+        """Interactive recovery: user picks which bundle to keep. The others
+        are either deleted (when ``--delete-bundle``) or moved to new branches
+        named ``<ref>_<random8>``."""
+        print(f"\nFix multiple bundles for repo {repo} and ref {ref}")
+        bundles = repos[repo]["refs"][ref]["bundles"]
+        for i, b in enumerate(bundles):
+            print(f"{i + 1}. {b['sha']} {b['lastModified']}")
+        while True:
+            try:
+                i = int(input("Enter the number of the bundle to keep: "))
+                if i <= 0 or i > len(bundles):
+                    continue
+                keep_sha = bundles[i - 1]["sha"]
+                print(f"Keeping {keep_sha}")
+                input("Press enter to confirm or Ctrl+C to cancel")
+                for b in bundles:
+                    sha = b["sha"]
+                    if sha == keep_sha:
+                        continue
+                    src_key = f"{self.prefix}/{ref}/{sha}.bundle"
+                    if self.delete_bundle:
+                        print(f"Removing {sha}")
+                        self.container.get_blob_client(src_key).delete_blob()
+                    else:
+                        tmp_branch = f"{ref}_{str(uuid.uuid4())[:8]}"
+                        dst_key = f"{self.prefix}/{tmp_branch}/{sha}.bundle"
+                        print(f"Moving {sha} to new branch {tmp_branch}")
+                        src_blob = self.container.get_blob_client(src_key)
+                        dst_blob = self.container.get_blob_client(dst_key)
+                        dst_blob.start_copy_from_url(src_blob.url)
+                        src_blob.delete_blob()
+                break
+            except ValueError:
+                print("Invalid input")
 
     def fix_head(self, repos: dict[str, Any], repo: str) -> None:
-        """Interactive recovery when HEAD is missing or points at a
-        non-existent ref. Asks the user which existing head to set as
-        the new HEAD. Implementation lands in S5."""
-        raise NotImplementedError("Doctor.fix_head — S5")
+        print(f"\nFix invalid HEAD for repo {repo}")
+        heads = [k for k in repos[repo]["refs"] if "heads" in k]
+        for i, head in enumerate(heads):
+            print(f"{i + 1}. {head.split('/')[-1]}")
+        while True:
+            try:
+                i = int(input("Enter the number of the branch to use as head: "))
+                if i <= 0 or i > len(heads):
+                    continue
+                head = heads[i - 1]
+                print(f"Setting {head} as HEAD")
+                self.container.get_blob_client(
+                    f"{self.prefix}/HEAD"
+                ).upload_blob(head.encode("utf-8"), overwrite=True)
+                break
+            except ValueError:
+                print("Invalid input")
 
     def list_and_handle_stale_locks(self) -> list[tuple[str, int]]:
-        """Scan the prefix for ``.lock`` blobs older than
-        ``self.lock_ttl_seconds``. Returns the list of (key, age_seconds);
-        deletes them when ``self.delete_stale_locks`` is True.
-        Implementation lands in S5."""
-        raise NotImplementedError("Doctor.list_and_handle_stale_locks — S5")
+        """Scan for ``.lock`` blobs older than ``self.lock_ttl_seconds``.
+        Returns ``[(key, age_seconds), ...]``; deletes them when
+        ``self.delete_stale_locks`` is True."""
+        print("\nScanning for stale locks...")
+        blobs = list(
+            self.container.list_blobs(name_starts_with=self.prefix + "/")
+        )
+        now = datetime.datetime.now(datetime.timezone.utc)
+        stale: list[tuple[str, int]] = []
+        for b in blobs:
+            if not b.name.endswith(".lock"):
+                continue
+            if b.last_modified is None:
+                continue
+            age = (now - b.last_modified).total_seconds()
+            if age > self.lock_ttl_seconds:
+                stale.append((b.name, int(age)))
+
+        if not stale:
+            print("No stale locks found.")
+            return stale
+
+        print("Found stale locks:")
+        for key, age in stale:
+            print(f" - {key} (age: {age}s)")
+
+        if self.delete_stale_locks:
+            print("\nDeleting stale locks...")
+            for key, _ in stale:
+                try:
+                    self.container.get_blob_client(key).delete_blob()
+                    print(f"Deleted {key}")
+                except HttpResponseError as e:
+                    print(f"Failed to delete {key}: {e}")
+        else:
+            print("\nRun with --delete-stale-locks to remove them automatically.")
+        return stale
 
 
 class ManageBranch:
-    """Manages a single named branch on the remote.
-
-    Used by the ``delete-branch``, ``protect``, and ``unprotect`` subcommands.
-
-    All methods are stubs in this sprint; implementation lands in S5.
-    """
+    """Manages a single named branch on the remote."""
 
     def __init__(self, container_client, prefix: str, branch: str) -> None:
         self.container = container_client
@@ -108,37 +227,117 @@ class ManageBranch:
             raise ValueError(f"Branch {self.branch} does not exist")
 
     def process_cmd(self, cmd: str) -> None:
-        """Dispatch to ``delete_branch`` / ``protect_branch`` / ``unprotect_branch``."""
-        raise NotImplementedError("ManageBranch.process_cmd — S5")
+        if cmd == "delete-branch":
+            self.delete_branch()
+        elif cmd == "protect":
+            self.protect_branch()
+        elif cmd == "unprotect":
+            self.unprotect_branch()
 
     def get_branch_content(self) -> list:
-        """List all blobs under ``<prefix>/refs/heads/<branch>/``.
-        Implementation lands in S5."""
-        raise NotImplementedError("ManageBranch.get_branch_content — S5")
+        return list(
+            self.container.list_blobs(
+                name_starts_with=f"{self.prefix}/refs/heads/{self.branch}/"
+            )
+        )
 
     def delete_branch(self) -> None:
-        """Interactive (y/N) deletion of all blobs under the branch prefix.
-        Implementation lands in S5."""
-        raise NotImplementedError("ManageBranch.delete_branch — S5")
+        objs = self.get_branch_content()
+        resp = input(f"Delete {self.branch} branch [yes/no]: ")
+        if resp.lower() == "yes":
+            for obj in objs:
+                self.container.get_blob_client(obj.name).delete_blob()
+            print(f"Branch {self.branch} has been deleted")
+        else:
+            print("Aborted")
 
     def protect_branch(self) -> None:
-        """Create the ``<prefix>/refs/heads/<branch>/PROTECTED#`` sentinel.
-        Implementation lands in S5."""
-        raise NotImplementedError("ManageBranch.protect_branch — S5")
+        sentinel = f"{self.prefix}/refs/heads/{self.branch}/PROTECTED#"
+        self.container.get_blob_client(sentinel).upload_blob(b"", overwrite=True)
+        print(f"Branch {self.branch} is now protected")
 
     def unprotect_branch(self) -> None:
-        """Delete the ``<prefix>/refs/heads/<branch>/PROTECTED#`` sentinel.
-        Implementation lands in S5."""
-        raise NotImplementedError("ManageBranch.unprotect_branch — S5")
+        sentinel = f"{self.prefix}/refs/heads/{self.branch}/PROTECTED#"
+        self.container.get_blob_client(sentinel).delete_blob()
+        print(f"Branch {self.branch} is now unprotected")
 
 
-def main() -> None:
-    """Console-script entry point for ``git-azblob``.
-
-    Subcommands: ``doctor`` / ``protect`` / ``unprotect`` / ``delete-branch``.
-    Implementation lands in S5."""
-    sys.stderr.write(
-        "git-azblob: not yet implemented "
-        "(scheduled for sprint S5 of the git-remote-azblob project).\n"
+def main() -> None:  # noqa: C901
+    """Console-script entry point for ``git-azblob``."""
+    parser = argparse.ArgumentParser(prog="git-azblob")
+    parser.add_argument("command")
+    parser.add_argument(
+        "remote",
+        help="The git remote name (e.g., origin) of an azblob:// remote",
     )
-    sys.exit(1)
+    parser.add_argument(
+        "-d",
+        "--delete-bundle",
+        action="store_true",
+        help="Delete the bundle instead of creating a new branch",
+    )
+    parser.add_argument(
+        "--lock-ttl",
+        type=int,
+        default=DEFAULT_LOCK_TTL_SECONDS,
+        help=(
+            f"Seconds after which a lock is considered stale "
+            f"(default: {DEFAULT_LOCK_TTL_SECONDS})"
+        ),
+    )
+    parser.add_argument(
+        "--delete-stale-locks",
+        action="store_true",
+        help="Delete stale lock files found during doctor run",
+    )
+    parser.add_argument(
+        "branch",
+        type=str,
+        nargs="?",
+        default=None,
+        help="Branch to manage (for protect/unprotect/delete-branch)",
+    )
+    args = parser.parse_args()
+
+    try:
+        remote_url = get_remote_url(args.remote)
+    except GitError as e:
+        sys.stderr.write(f"fatal: {e}\n")
+        sys.exit(1)
+
+    _scheme, container_name, prefix = parse_git_url(remote_url)
+    if container_name is None or prefix is None:
+        sys.stderr.write(f"fatal: invalid remote URL '{remote_url}'\n")
+        sys.exit(1)
+
+    try:
+        container_client = build_container_client(container_name)
+        if args.command == "doctor":
+            Doctor(
+                container_client,
+                prefix,
+                delete_bundle=args.delete_bundle,
+                lock_ttl_seconds=args.lock_ttl,
+                delete_stale_locks=args.delete_stale_locks,
+            ).run()
+        elif args.command in ("delete-branch", "protect", "unprotect"):
+            if args.branch is None:
+                sys.stderr.write("fatal: branch argument is required\n")
+                sys.exit(1)
+            try:
+                ManageBranch(container_client, prefix, args.branch).process_cmd(
+                    args.command
+                )
+            except ValueError as e:
+                sys.stderr.write(f"fatal: {e}\n")
+                sys.exit(1)
+        else:
+            sys.stderr.write(f"fatal: unknown command '{args.command}'\n")
+            sys.exit(1)
+        sys.exit(0)
+    except ClientAuthenticationError as e:
+        sys.stderr.write(f"fatal: invalid credentials: {e}\n")
+        sys.exit(1)
+    except HttpResponseError as e:
+        sys.stderr.write(f"fatal: Azure storage error: {e}\n")
+        sys.exit(1)

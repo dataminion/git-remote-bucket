@@ -213,9 +213,12 @@ def test_doctor_fix_head_sets_chosen_ref(input_mock, container_mock):
 
 
 def test_manage_branch_get_content_lists_branch_blobs(container_mock):
-    container_mock.list_blobs.return_value = iter(
-        [make_blob_props(f"{PREFIX}/refs/heads/{BRANCH}/{SHA1}.bundle")]
-    )
+    """ManageBranch.__init__ + the test body each call list_blobs, so use a
+    callable side_effect that returns a fresh iterator on every call."""
+    def list_blobs(name_starts_with=None, **_kwargs):
+        return iter([make_blob_props(f"{PREFIX}/refs/heads/{BRANCH}/{SHA1}.bundle")])
+
+    container_mock.list_blobs.side_effect = list_blobs
 
     mb = ManageBranch(container_mock, PREFIX, BRANCH)
     contents = mb.get_branch_content()
@@ -258,12 +261,15 @@ def test_manage_branch_unprotect_deletes_sentinel(container_mock):
 @patch("builtins.input", side_effect=["yes"])
 def test_manage_branch_delete_branch_confirms_then_deletes(input_mock, container_mock):
     """delete-branch must prompt for confirmation; "yes" → all blobs deleted."""
-    container_mock.list_blobs.return_value = iter(
-        [
-            make_blob_props(f"{PREFIX}/refs/heads/{BRANCH}/{SHA1}.bundle"),
-            make_blob_props(f"{PREFIX}/refs/heads/{BRANCH}/PROTECTED#"),
-        ]
-    )
+    def list_blobs(name_starts_with=None, **_kwargs):
+        return iter(
+            [
+                make_blob_props(f"{PREFIX}/refs/heads/{BRANCH}/{SHA1}.bundle"),
+                make_blob_props(f"{PREFIX}/refs/heads/{BRANCH}/PROTECTED#"),
+            ]
+        )
+
+    container_mock.list_blobs.side_effect = list_blobs
 
     mb = ManageBranch(container_mock, PREFIX, BRANCH)
     mb.delete_branch()

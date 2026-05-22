@@ -43,7 +43,7 @@ MOCK_BUNDLE_CONTENT = b"MOCK_BUNDLE_CONTENT"
 MOCK_ARCHIVE_CONTENT = b"MOCK_ARCHIVE_CONTENT"
 BRANCH = "pytest"
 PREFIX = "test_prefix"
-CONTAINER = "test_container"
+CONTAINER = "test-container"
 
 
 # --- helpers ----------------------------------------------------------------

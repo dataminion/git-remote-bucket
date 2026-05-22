@@ -40,7 +40,7 @@ from .conftest import PREFIX, SHA1
 
 OID = "abc123def456"
 LFS_BLOB_KEY = f"{PREFIX}/lfs/{OID}"
-VALID_URI = f"azblob://test_container/{PREFIX}"
+VALID_URI = f"azblob://test-container/{PREFIX}"
 
 
 # ---------------------------------------------------------------------------
@@ -53,7 +53,7 @@ def test_lfs_process_parses_valid_uri(stdout_mock):
     """A valid azblob:// URI must populate container + prefix and ack on stdout."""
     lfs = LFSProcess(VALID_URI)
 
-    assert lfs.container == "test_container"
+    assert lfs.container == "test-container"
     assert lfs.prefix == PREFIX
     # LFS protocol: ack the init event with an empty JSON object
     assert stdout_mock.getvalue().strip().endswith("{}")
@@ -123,19 +123,23 @@ def test_write_error_event(stdout_mock):
 
 @patch("git_remote_azblob.lfs.build_container_client")
 @patch("sys.stdout", new_callable=StringIO)
-def test_upload_uploads_and_emits_complete(stdout_mock, build_cc_mock, container_mock):
+def test_upload_uploads_and_emits_complete(
+    stdout_mock, build_cc_mock, container_mock, tmp_path
+):
     """Happy path: file is uploaded to <prefix>/lfs/<oid> and a complete event is emitted."""
     build_cc_mock.return_value = container_mock
-    # No existing blob for this oid
     container_mock.list_blobs.return_value = iter([])
 
+    # Real file on disk so the upload's open() succeeds
+    src = tmp_path / "lfs-payload"
+    src.write_bytes(b"fake-lfs-payload")
+
     lfs = LFSProcess(VALID_URI)
-    lfs.upload({"event": "upload", "oid": OID, "path": "/tmp/fake-lfs-file"})
+    lfs.upload({"event": "upload", "oid": OID, "path": str(src)})
 
     blob = container_mock._blob_clients[LFS_BLOB_KEY]
     assert blob.upload_blob.call_count == 1
 
-    # The last stdout line should be a complete event for this oid
     last_line = stdout_mock.getvalue().strip().split("\n")[-1]
     payload = json.loads(last_line)
     assert payload["event"] == "complete"
@@ -148,9 +152,12 @@ def test_upload_uploads_and_emits_complete(stdout_mock, build_cc_mock, container
 def test_upload_short_circuits_when_oid_exists(
     stdout_mock, build_cc_mock, container_mock
 ):
-    """Idempotency: if a blob with the same oid already exists, skip upload."""
+    """Idempotency: if a blob with the same oid already exists, skip upload.
+
+    Note: the short-circuit happens BEFORE any get_blob_client call, so the
+    assertion looks at total upload_blob calls across all blob clients
+    (which should be zero), not at a specific blob client (which won't exist)."""
     build_cc_mock.return_value = container_mock
-    # The oid already exists in storage
     existing = MagicMock()
     existing.name = LFS_BLOB_KEY
     container_mock.list_blobs.return_value = iter([existing])
@@ -158,8 +165,10 @@ def test_upload_short_circuits_when_oid_exists(
     lfs = LFSProcess(VALID_URI)
     lfs.upload({"event": "upload", "oid": OID, "path": "/tmp/fake-lfs-file"})
 
-    blob = container_mock._blob_clients[LFS_BLOB_KEY]
-    assert blob.upload_blob.call_count == 0  # no re-upload
+    total_uploads = sum(
+        b.upload_blob.call_count for b in container_mock._blob_clients.values()
+    )
+    assert total_uploads == 0
 
     last_line = stdout_mock.getvalue().strip().split("\n")[-1]
     payload = json.loads(last_line)
